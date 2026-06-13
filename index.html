@@ -290,6 +290,36 @@
 
   .full-width { width: 100%; justify-content: center; margin-top: var(--space-2); }
 
+  .loop-bank { display: flex; gap: var(--space-2); width: 100%; }
+  .loop-slot {
+    flex: 1; aspect-ratio: 1;
+    border-radius: var(--radius-md);
+    background: var(--color-surface-2);
+    border: 1px solid var(--color-divider);
+    color: var(--color-text-muted);
+    font-family: var(--font-body);
+    font-size: var(--text-sm);
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    cursor: pointer;
+    transition: var(--transition-fast);
+    display: flex; align-items: center; justify-content: center;
+  }
+  .loop-slot:hover { border-color: var(--color-glow-teal); color: var(--color-glow-teal); }
+  .loop-slot.playing {
+    background: oklch(from var(--color-glow-teal) l c h / 0.15);
+    border-color: var(--color-glow-teal);
+    color: var(--color-glow-teal);
+    box-shadow: 0 0 8px oklch(from var(--color-glow-teal) l c h / 0.4);
+  }
+  .loop-slot.muted { border-color: var(--color-glow-teal); color: var(--color-text-faint); }
+  .loop-slot.recording {
+    background: rgba(255, 80, 80, 0.15);
+    border-color: #ff5050;
+    color: #ff5050;
+    animation: rec-pulse 1s ease-in-out infinite;
+  }
+
   /* ---------------- Bottom hint ---------------- */
   #bottom-hint {
     position: absolute; bottom: var(--space-8); left: 50%;
@@ -415,6 +445,14 @@
         <input type="range" id="nature-master-vol" min="0" max="1" step="0.01" value="0.5" aria-label="Master nature volume">
         <span class="control-value" id="nature-master-value">50%</span>
       </div>
+
+      <div class="divider"></div>
+
+      <div class="control-row">
+        <span class="control-label"><span class="control-icon" aria-hidden="true">♫</span>Ghost Keys</span>
+        <input type="range" id="ghost-vol" min="0" max="1" step="0.01" value="0.18" aria-label="Ghost keys volume">
+        <label class="switch"><input type="checkbox" id="ghost-toggle" aria-label="Toggle ghost keys"><span class="switch-track"></span></label>
+      </div>
     </aside>
 
     <aside id="bass-panel" class="side-panel right" aria-label="Bass engine controls">
@@ -484,6 +522,19 @@
         <span class="control-label">Evolve</span>
         <span></span>
         <label class="switch"><input type="checkbox" id="evolve-toggle" aria-label="Toggle auto-evolve"><span class="switch-track"></span></label>
+      </div>
+
+      <div class="divider"></div>
+
+      <div class="control-row stacked">
+        <span class="panel-title" style="margin: 0;">Loop Bank</span>
+        <div class="loop-bank" id="loop-bank" role="group" aria-label="Loop bank">
+          <button class="loop-slot empty" data-slot="0" aria-label="Loop slot 1, empty">1</button>
+          <button class="loop-slot empty" data-slot="1" aria-label="Loop slot 2, empty">2</button>
+          <button class="loop-slot empty" data-slot="2" aria-label="Loop slot 3, empty">3</button>
+          <button class="loop-slot empty" data-slot="3" aria-label="Loop slot 4, empty">4</button>
+        </div>
+        <span class="control-value" style="text-align: left; min-width: 0;">tap to record (8s) · tap to mute · hold to clear</span>
       </div>
 
       <button id="clear-btn" class="btn-pill full-width" title="Clear canvas (Space)">✕ Clear Canvas</button>
@@ -566,6 +617,7 @@
   ===================================================================== */
   let audioCtx, masterGain, compressor, analyser, recordDest;
   let bassFilter, bassDryGain, bassWetGain, bassConvolver, bassDelay, bassDelayFeedback;
+  let bassBus, loopTapGain, loopsMasterGain;
   let bassOsc1, bassGain1, bassOsc2, bassGain2;
   let audioStartTime = 0;
   let lastTriggerTime = 0;
@@ -658,14 +710,28 @@
     bassDelayFeedback.gain.value = bassEngine.delayFeedback;
 
     bassFilter.connect(bassDryGain);
-    bassDryGain.connect(masterGain);
-
     bassFilter.connect(bassDelay);
     bassDelay.connect(bassDelayFeedback);
     bassDelayFeedback.connect(bassDelay);
     bassDelay.connect(bassConvolver);
     bassConvolver.connect(bassWetGain);
-    bassWetGain.connect(masterGain);
+
+    // Combine dry + reverb tail into one bus — this is what the loop
+    // recorder taps, and what feeds the master output.
+    bassBus = audioCtx.createGain();
+    bassBus.gain.value = 1;
+    bassDryGain.connect(bassBus);
+    bassWetGain.connect(bassBus);
+    bassBus.connect(masterGain);
+
+    loopTapGain = audioCtx.createGain();
+    loopTapGain.gain.value = 1;
+    bassBus.connect(loopTapGain);
+
+    // Loop bank playback bus
+    loopsMasterGain = audioCtx.createGain();
+    loopsMasterGain.gain.value = 0.9;
+    loopsMasterGain.connect(masterGain);
 
     bassOsc1 = audioCtx.createOscillator();
     bassOsc1.type = bassEngine.waveform;
@@ -1012,6 +1078,271 @@
   }
 
   /* =====================================================================
+     GHOST KEYS — ambient, randomly-placed haunted piano tones with a
+     long, dark reverb tail. Off by default.
+  ===================================================================== */
+  const GHOST_INTERVALS = [0, 2, 4, 6, 8, 10, 12, 14]; // whole-tone, ~2 octaves
+  let ghostScale = [];
+  let ghostMasterGain, ghostWet, ghostDry, ghostConvolver, ghostConvolverGain;
+  let ghostDelay, ghostDelayFeedback, ghostDelayGain;
+  let ghostEnabled = false;
+  let ghostTimer = null;
+
+  function buildGhostScale(rootFreq) {
+    const base = rootFreq * 8; // a few octaves above the bass register
+    return GHOST_INTERVALS.map((semi) => base * Math.pow(2, semi / 12));
+  }
+
+  function initGhostKeys() {
+    ghostScale = buildGhostScale(noteToFreq(bassEngine.rootNote));
+
+    ghostMasterGain = audioCtx.createGain();
+    ghostMasterGain.gain.value = 0.18;
+    ghostMasterGain.connect(masterGain);
+
+    ghostWet = audioCtx.createGain();
+    ghostWet.gain.value = 1;
+
+    ghostDry = audioCtx.createGain();
+    ghostDry.gain.value = 0.3;
+    ghostWet.connect(ghostDry);
+    ghostDry.connect(ghostMasterGain);
+
+    ghostConvolver = audioCtx.createConvolver();
+    ghostConvolver.buffer = createImpulseResponse(audioCtx, 4.5, 3.5);
+    ghostConvolverGain = audioCtx.createGain();
+    ghostConvolverGain.gain.value = 0.8;
+    ghostWet.connect(ghostConvolver);
+    ghostConvolver.connect(ghostConvolverGain);
+    ghostConvolverGain.connect(ghostMasterGain);
+
+    ghostDelay = audioCtx.createDelay(1.0);
+    ghostDelay.delayTime.value = 0.6;
+    ghostDelayFeedback = audioCtx.createGain();
+    ghostDelayFeedback.gain.value = 0.35;
+    ghostDelayGain = audioCtx.createGain();
+    ghostDelayGain.gain.value = 0.5;
+    ghostWet.connect(ghostDelay);
+    ghostDelay.connect(ghostDelayFeedback);
+    ghostDelayFeedback.connect(ghostDelay);
+    ghostDelay.connect(ghostDelayGain);
+    ghostDelayGain.connect(ghostMasterGain);
+  }
+
+  function playGhostKey() {
+    if (!audioCtx || !ghostScale.length) return;
+    const ctx = audioCtx;
+    const now = ctx.currentTime;
+    const freq = ghostScale[Math.floor(Math.random() * ghostScale.length)];
+
+    const env = ctx.createGain();
+    env.gain.setValueAtTime(0.0001, now);
+    env.gain.exponentialRampToValueAtTime(0.5, now + 0.008);
+    const tail = 3 + Math.random() * 2.5;
+    env.gain.exponentialRampToValueAtTime(0.0001, now + tail);
+    env.connect(ghostWet);
+
+    const osc1 = ctx.createOscillator();
+    osc1.type = 'sine';
+    osc1.frequency.value = freq;
+    osc1.connect(env);
+
+    const osc2 = ctx.createOscillator();
+    osc2.type = 'triangle';
+    osc2.frequency.value = freq;
+    osc2.detune.value = (Math.random() - 0.5) * 18;
+    osc2.connect(env);
+
+    osc1.start(now); osc2.start(now);
+    osc1.stop(now + tail + 0.5);
+    osc2.stop(now + tail + 0.5);
+
+    spawnGhostRipple(Math.random() * viewW, Math.random() * viewH, registerColorForFreq(freq));
+  }
+
+  function scheduleNextGhostKey() {
+    if (!ghostEnabled) return;
+    const delay = (4 + Math.random() * 11) * 1000;
+    ghostTimer = setTimeout(() => {
+      playGhostKey();
+      scheduleNextGhostKey();
+    }, delay);
+  }
+
+  function setGhostEnabled(on) {
+    ghostEnabled = on;
+    if (on) {
+      if (!ghostTimer) scheduleNextGhostKey();
+    } else if (ghostTimer) {
+      clearTimeout(ghostTimer);
+      ghostTimer = null;
+    }
+  }
+
+  function setGhostVolume(v) {
+    if (ghostMasterGain) ghostMasterGain.gain.setTargetAtTime(v, audioCtx.currentTime, 0.2);
+  }
+
+  /* =====================================================================
+     LOOP BANK — 4 slots, up to 8s each. Tap an empty slot to record the
+     live bass output; tap again to stop early. Tap a playing slot to
+     mute/unmute; hold to clear it.
+  ===================================================================== */
+  const LOOP_SLOT_COUNT = 4;
+  const LOOP_MAX_SECONDS = 8;
+  let loopProcessor = null;
+  let recordingSlot = null;
+  const loopSlots = [];
+
+  function initLoopBank() {
+    for (let i = 0; i < LOOP_SLOT_COUNT; i++) {
+      const gain = audioCtx.createGain();
+      gain.gain.value = 1;
+      gain.connect(loopsMasterGain);
+      loopSlots.push({
+        state: 'empty', // 'empty' | 'recording' | 'playing' | 'muted'
+        buffer: null,
+        source: null,
+        gain,
+        data: null,
+        capacity: 0,
+        writeIndex: 0,
+        recordStart: 0,
+      });
+    }
+  }
+
+  function ensureLoopRecorder() {
+    if (loopProcessor || !audioCtx) return;
+    try {
+      loopProcessor = audioCtx.createScriptProcessor(4096, 1, 1);
+      loopTapGain.connect(loopProcessor);
+      loopProcessor.connect(audioCtx.destination);
+      loopProcessor.onaudioprocess = (e) => {
+        if (recordingSlot === null) return;
+        const slot = loopSlots[recordingSlot];
+        const input = e.inputBuffer.getChannelData(0);
+        const remaining = slot.capacity - slot.writeIndex;
+        if (remaining <= 0) return;
+        const toCopy = Math.min(remaining, input.length);
+        slot.data.set(input.subarray(0, toCopy), slot.writeIndex);
+        slot.writeIndex += toCopy;
+        if (slot.writeIndex >= slot.capacity) finishRecording(recordingSlot);
+      };
+    } catch (err) {
+      console.warn('DubCanvas: loop recording unavailable', err);
+    }
+  }
+
+  function startSlotRecording(i) {
+    if (!audioCtx) return;
+    resumeAudio();
+    ensureLoopRecorder();
+    if (!loopProcessor) return;
+    if (recordingSlot !== null && recordingSlot !== i) finishRecording(recordingSlot);
+
+    const slot = loopSlots[i];
+    stopSlotPlayback(i);
+    slot.capacity = Math.floor(audioCtx.sampleRate * LOOP_MAX_SECONDS);
+    slot.data = new Float32Array(slot.capacity);
+    slot.writeIndex = 0;
+    slot.recordStart = performance.now();
+    slot.state = 'recording';
+    recordingSlot = i;
+  }
+
+  function finishRecording(i) {
+    const slot = loopSlots[i];
+    if (recordingSlot !== i) return;
+    recordingSlot = null;
+    const length = slot.writeIndex;
+
+    if (!slot.data || length < audioCtx.sampleRate * 0.25) {
+      slot.state = 'empty';
+      slot.data = null;
+      slot.buffer = null;
+      return;
+    }
+
+    const buffer = audioCtx.createBuffer(1, length, audioCtx.sampleRate);
+    buffer.copyToChannel(slot.data.subarray(0, length), 0);
+    slot.buffer = buffer;
+    slot.data = null;
+    startSlotPlayback(i);
+  }
+
+  function startSlotPlayback(i) {
+    const slot = loopSlots[i];
+    if (!slot.buffer) return;
+    const source = audioCtx.createBufferSource();
+    source.buffer = slot.buffer;
+    source.loop = true;
+    source.loopEnd = slot.buffer.duration;
+    source.connect(slot.gain);
+    slot.gain.gain.value = 1;
+    source.start();
+    slot.source = source;
+    slot.state = 'playing';
+  }
+
+  function stopSlotPlayback(i) {
+    const slot = loopSlots[i];
+    if (slot.source) {
+      try { slot.source.stop(); } catch (err) {}
+      try { slot.source.disconnect(); } catch (err) {}
+      slot.source = null;
+    }
+  }
+
+  function clearSlot(i) {
+    const slot = loopSlots[i];
+    if (recordingSlot === i) recordingSlot = null;
+    stopSlotPlayback(i);
+    slot.state = 'empty';
+    slot.buffer = null;
+    slot.data = null;
+    updateLoopUI();
+  }
+
+  function onLoopSlotTap(i) {
+    if (!audioCtx) return;
+    const slot = loopSlots[i];
+    switch (slot.state) {
+      case 'empty':
+        startSlotRecording(i);
+        break;
+      case 'recording':
+        finishRecording(i);
+        break;
+      case 'playing':
+        slot.gain.gain.setTargetAtTime(0, audioCtx.currentTime, 0.05);
+        slot.state = 'muted';
+        break;
+      case 'muted':
+        slot.gain.gain.setTargetAtTime(1, audioCtx.currentTime, 0.05);
+        slot.state = 'playing';
+        break;
+    }
+    updateLoopUI();
+  }
+
+  function updateLoopUI() {
+    for (let i = 0; i < loopSlots.length; i++) {
+      const slot = loopSlots[i];
+      const btn = document.querySelector('.loop-slot[data-slot="' + i + '"]');
+      if (!btn) continue;
+      btn.classList.remove('empty', 'recording', 'playing', 'muted');
+      btn.classList.add(slot.state);
+      if (slot.state === 'recording') {
+        const elapsed = (performance.now() - slot.recordStart) / 1000;
+        btn.textContent = Math.max(0, LOOP_MAX_SECONDS - elapsed).toFixed(1);
+      } else {
+        btn.textContent = String(i + 1);
+      }
+    }
+  }
+
+  /* =====================================================================
      CANVAS SETUP
   ===================================================================== */
   const bgCanvas = document.getElementById('bg-canvas');
@@ -1080,7 +1411,75 @@
     }
     bgCtx.globalAlpha = 1;
 
+    drawNoteGrid(bgCtx);
+
     state.bassActivity *= 0.94;
+  }
+
+  /* =====================================================================
+     NOTE-GRID DOTS — visualizes the scale/octave mapping under the
+     drawing surface, and pulses where a stroke "lands" on a note.
+  ===================================================================== */
+  const NOTE_GRID_BANDS = [
+    { center: 0.165, octaveShift: 1 },
+    { center: 0.5, octaveShift: 0 },
+    { center: 0.835, octaveShift: -1 },
+  ];
+  const noteGridImpacts = []; // { col, row, time }
+
+  function registerNoteImpact(col, row) {
+    noteGridImpacts.push({ col, row, time: performance.now() });
+    if (noteGridImpacts.length > 60) noteGridImpacts.shift();
+  }
+
+  function drawNoteGrid(ctx) {
+    const cols = bassEngine.scaleFreqs.length;
+    const colWidth = viewW / cols;
+    const bandHeight = viewH / NOTE_GRID_BANDS.length;
+    const now = performance.now();
+
+    for (let row = 0; row < NOTE_GRID_BANDS.length; row++) {
+      const band = NOTE_GRID_BANDS[row];
+      const y = band.center * viewH;
+      for (let col = 0; col < cols; col++) {
+        const x = (col + 0.5) * colWidth;
+        const freq = Math.min(2000, Math.max(20, bassEngine.scaleFreqs[col] * Math.pow(2, band.octaveShift + bassEngine.octaveOffset)));
+        const color = registerColorForFreq(freq);
+
+        let pulse = 0;
+        for (let i = noteGridImpacts.length - 1; i >= 0; i--) {
+          const imp = noteGridImpacts[i];
+          if (imp.col === col && imp.row === row) {
+            const t = (now - imp.time) / 1100;
+            if (t < 1) pulse = Math.max(pulse, 1 - t);
+          }
+        }
+
+        if (pulse > 0) {
+          ctx.save();
+          ctx.globalAlpha = pulse * 0.10;
+          ctx.fillStyle = color;
+          ctx.fillRect(col * colWidth, row * bandHeight, colWidth, bandHeight);
+          ctx.restore();
+        }
+
+        ctx.save();
+        ctx.globalAlpha = 0.12 + pulse * 0.75;
+        ctx.fillStyle = color;
+        if (!state.reducedMotion && pulse > 0) {
+          ctx.shadowBlur = 10 * pulse;
+          ctx.shadowColor = color;
+        }
+        ctx.beginPath();
+        ctx.arc(x, y, 2 + pulse * 4, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
+    }
+
+    for (let i = noteGridImpacts.length - 1; i >= 0; i--) {
+      if (now - noteGridImpacts[i].time > 1100) noteGridImpacts.splice(i, 1);
+    }
   }
 
   /* =====================================================================
@@ -1142,6 +1541,33 @@
       ctx.shadowColor = p.color;
       ctx.beginPath();
       ctx.arc(p.x, p.y, t * 80, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    }
+  }
+
+  // Slow, translucent ripples for Ghost Keys — surfacing and sinking back
+  // into the dark, independent of where the user is drawing.
+  const ghostRipples = [];
+  function spawnGhostRipple(x, y, color) {
+    if (state.reducedMotion) return;
+    ghostRipples.push({ x, y, color, start: performance.now() });
+  }
+  function drawGhostRipples(ctx) {
+    const now = performance.now();
+    for (let i = ghostRipples.length - 1; i >= 0; i--) {
+      const p = ghostRipples[i];
+      const t = (now - p.start) / 2600;
+      if (t >= 1) { ghostRipples.splice(i, 1); continue; }
+      const ease = Math.sin(t * Math.PI); // fade in, then out
+      ctx.save();
+      ctx.globalAlpha = ease * 0.35;
+      ctx.strokeStyle = p.color;
+      ctx.lineWidth = 1.5;
+      ctx.shadowBlur = 10;
+      ctx.shadowColor = p.color;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, 20 + t * 140, 0, Math.PI * 2);
       ctx.stroke();
       ctx.restore();
     }
@@ -1332,6 +1758,9 @@
 
     stroke.registerColor = registerColorForFreq(freq);
 
+    const gridRow = octaveShift === 1 ? 0 : octaveShift === -1 ? 2 : 1;
+    registerNoteImpact(scaleIndex, gridRow);
+
     scheduleBassNote(freq, { pressure: point.pressure, velocity: stroke.velocity, x: point.x, y: point.y });
   }
 
@@ -1357,6 +1786,7 @@
       if (particles[i].life <= 0) particles.splice(i, 1);
     }
     drawPulses(particleCtx);
+    drawGhostRipples(particleCtx);
     drawWaveform(particleCtx);
 
     frameCount++;
@@ -1433,6 +1863,10 @@
       document.getElementById('nature-master-value').textContent = Math.round(v * 100) + '%';
     });
 
+    // Ghost Keys
+    document.getElementById('ghost-vol').addEventListener('input', (e) => setGhostVolume(parseFloat(e.target.value)));
+    document.getElementById('ghost-toggle').addEventListener('change', (e) => setGhostEnabled(e.target.checked));
+
     // Root note buttons
     document.querySelectorAll('#root-group button').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -1442,6 +1876,7 @@
         const root = btn.dataset.root + '2';
         bassEngine.rootNote = root;
         bassEngine.scaleFreqs = buildScale(noteToFreq(root));
+        ghostScale = buildGhostScale(noteToFreq(root));
       });
     });
 
@@ -1502,6 +1937,39 @@
 
     // Clear
     document.getElementById('clear-btn').addEventListener('click', clearCanvas);
+
+    // Loop bank: tap to record/stop/mute/unmute, hold to clear
+    document.querySelectorAll('.loop-slot').forEach((btn) => {
+      const i = parseInt(btn.dataset.slot, 10);
+      let holdTimer = null;
+      let held = false;
+
+      const startHold = (e) => {
+        e.preventDefault();
+        held = false;
+        if (loopSlots[i].state === 'empty') return;
+        holdTimer = setTimeout(() => {
+          held = true;
+          clearSlot(i);
+        }, 600);
+      };
+      const endHold = (e) => {
+        e.preventDefault();
+        if (holdTimer) { clearTimeout(holdTimer); holdTimer = null; }
+        if (!held) onLoopSlotTap(i);
+        held = false;
+      };
+      const cancelHold = () => {
+        if (holdTimer) { clearTimeout(holdTimer); holdTimer = null; }
+        held = false;
+      };
+
+      btn.addEventListener('pointerdown', startHold);
+      btn.addEventListener('pointerup', endHold);
+      btn.addEventListener('pointerleave', cancelHold);
+      btn.addEventListener('pointercancel', cancelHold);
+    });
+    setInterval(updateLoopUI, 100);
 
     // REC
     document.getElementById('rec-btn').addEventListener('click', () => {
@@ -1706,6 +2174,16 @@
         initNature();
       } catch (err) {
         console.error('DubCanvas: nature sounds failed to initialize', err);
+      }
+      try {
+        initGhostKeys();
+      } catch (err) {
+        console.error('DubCanvas: ghost keys failed to initialize', err);
+      }
+      try {
+        initLoopBank();
+      } catch (err) {
+        console.error('DubCanvas: loop bank failed to initialize', err);
       }
     }
 
