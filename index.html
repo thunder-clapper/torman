@@ -49,7 +49,13 @@
     --panel-width: 280px;
   }
 
-  * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
+  * {
+    box-sizing: border-box; margin: 0; padding: 0;
+    -webkit-tap-highlight-color: transparent;
+    -webkit-touch-callout: none;
+    -webkit-user-select: none;
+    user-select: none;
+  }
 
   html, body {
     height: 100%;
@@ -130,8 +136,8 @@
 
   /* ---------------- Edge toggles ---------------- */
   .edge-toggle {
-    position: absolute; top: 50%; transform: translateY(-50%);
-    width: 44px; height: 64px;
+    position: absolute;
+    width: 44px;
     display: flex; align-items: center; justify-content: center;
     background: rgba(14, 19, 24, 0.7);
     background: oklch(from var(--color-surface) l c h / 0.7);
@@ -142,12 +148,14 @@
     letter-spacing: 0.2em;
     cursor: pointer;
     transition: color var(--transition-fast), border-color var(--transition-fast), opacity var(--transition-smooth);
-    writing-mode: vertical-rl;
     z-index: 2;
   }
   .edge-toggle:hover, .edge-toggle.active { color: var(--color-glow-teal); border-color: var(--color-glow-teal); }
-  .edge-toggle.left { left: 0; border-radius: 0 var(--radius-lg) var(--radius-lg) 0; border-left: none; }
   .edge-toggle.right { right: 0; border-radius: var(--radius-lg) 0 0 var(--radius-lg); border-right: none; writing-mode: vertical-lr; }
+
+  /* BASS and AMBIENCE stacked on the right edge, centered as a pair */
+  #bass-toggle { top: calc(50% - 108px); height: 64px; }
+  #nature-toggle { top: calc(50% - 32px); height: 140px; font-size: var(--text-xs); }
 
   /* ---------------- Side panels ---------------- */
   .side-panel {
@@ -161,8 +169,6 @@
     display: flex; flex-direction: column; gap: var(--space-4);
     z-index: 1;
   }
-  .side-panel.left { left: 0; transform: translateX(-100%); border-right: 1px solid var(--color-divider); }
-  .side-panel.left.open { transform: translateX(0); }
   .side-panel.right { right: 0; transform: translateX(100%); border-left: 1px solid var(--color-divider); }
   .side-panel.right.open { transform: translateX(0); }
 
@@ -365,18 +371,18 @@
       </div>
     </header>
 
-    <button id="nature-toggle" class="edge-toggle left" aria-expanded="false" aria-controls="nature-panel" title="Nature sounds (N)">〜 · ♪</button>
     <button id="bass-toggle" class="edge-toggle right" aria-expanded="false" aria-controls="bass-panel" title="Bass engine (B)">BASS</button>
+    <button id="nature-toggle" class="edge-toggle right" aria-expanded="false" aria-controls="nature-panel" title="Ambience (N)">AMBIENCE</button>
 
     <div id="audio-banner" role="status">
       <span id="audio-status-text">tap anywhere to enable sound</span>
       <button id="test-tone-btn" class="btn-pill" type="button">Test Tone</button>
     </div>
 
-    <aside id="nature-panel" class="side-panel left" aria-label="Nature sound controls">
+    <aside id="nature-panel" class="side-panel right" aria-label="Ambience controls">
       <div class="panel-header">
-        <h2 class="panel-title">Nature Sounds</h2>
-        <button class="panel-close" data-close-panel aria-label="Close nature sounds panel">✕</button>
+        <h2 class="panel-title">Ambience</h2>
+        <button class="panel-close" data-close-panel aria-label="Close ambience panel">✕</button>
       </div>
 
       <div class="control-row">
